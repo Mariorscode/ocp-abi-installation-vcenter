@@ -9,6 +9,11 @@
 # storage_disks_gb column on an NVMe controller, which is what ODF expects
 # to find, and to label the node so ODF will consume it.
 #
+# role=gpu is also an ordinary worker. The role prepares the VM for PCI
+# passthrough of a GPU: EFI firmware, a 64-bit MMIO window big enough for the
+# GPU's BARs, a full memory reservation, and the PCI device(s) listed in the
+# pci_devices column. See "GPU nodes" in README.md.
+#
 # Usage:
 #   scripts/add-nodes.sh                         # auto-generate nodes-config.yaml
 #   scripts/add-nodes.sh --manual-nodes-config   # use your own config/nodes-config.yaml
@@ -59,8 +64,8 @@ mkdir -p "$GOVC_HOME"
 # Day-2 control-plane changes aren't handled by this flow, so refuse early
 # rather than let oc adm node-image create fail confusingly later.
 if grep -vE '^[[:space:]]*(#|$)' config/new-nodes.csv | tail -n +2 |
-   awk -F',' '$2!="worker" && $2!="storage"' | grep -q .; then
-  die "config/new-nodes.csv: only role=worker or role=storage is supported for day-2 node addition"
+   awk -F',' '$2!="worker" && $2!="storage" && $2!="gpu"' | grep -q .; then
+  die "config/new-nodes.csv: only role=worker, role=storage or role=gpu is supported for day-2 node addition"
 fi
 
 # Validate storage_disks_gb column for storage nodes, and that it's not
@@ -80,6 +85,19 @@ fi
 if grep -vE '^[[:space:]]*(#|$)' config/new-nodes.csv | tail -n +2 |
    awk -F',' '$2!="storage"{gsub(/[[:space:]\r]/,"",$12); if ($12!="") print}' | grep -q .; then
   die "config/new-nodes.csv: storage_disks_gb is only valid with role=storage"
+fi
+
+# pci_devices (last column) is only meaningful for GPU passthrough. Host PCI
+# addresses as govc device.pci.ls prints them, '|'-separated.
+if grep -vE '^[[:space:]]*(#|$)' config/new-nodes.csv | tail -n +2 |
+   awk -F',' '$2!="gpu"{gsub(/[[:space:]\r]/,"",$14); if ($14!="") print}' | grep -q .; then
+  die "config/new-nodes.csv: pci_devices is only valid with role=gpu"
+fi
+
+if grep -vE '^[[:space:]]*(#|$)' config/new-nodes.csv | tail -n +2 |
+   awk -F',' '$2=="gpu"{gsub(/[[:space:]\r]/,"",$14); if ($14=="") next; n=split($14,d,"|");
+              for(i=1;i<=n;i++) if (d[i] !~ /^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$/) { print; next }}' | grep -q .; then
+  die "config/new-nodes.csv: pci_devices must be '|'-separated PCI addresses, e.g. 0000:3b:00.0"
 fi
 
 # Same clusters/<cluster>/ layout install.sh writes, so the kubeconfig is
@@ -145,7 +163,7 @@ done < <(grep -vE '^[[:space:]]*(#|$)' config/new-nodes.csv | tail -n +2 |
 # ==========================
 
 say_step 2 4 "Creating VM(s) from config/new-nodes.csv"
-echo "name,role,mac_mode,mac,ip,prefix,gateway,dns,cpu,memory_mb,disk_gb,storage_disks_gb,network" > "$RESOLVED_CSV"
+echo "name,role,mac_mode,mac,ip,prefix,gateway,dns,cpu,memory_mb,disk_gb,storage_disks_gb,network,pci_devices" > "$RESOLVED_CSV"
 
 # Same vSphere extraConfig settings as install.sh, kept in sync with it:
 #   disk.EnableUUID   - required for RHCOS disks to mount correctly on vSphere
@@ -161,12 +179,13 @@ if [[ -z "${NTP_SERVERS:-}" ]]; then
 fi
 
 grep -vE '^[[:space:]]*(#|$)' config/new-nodes.csv | tail -n +2 |
-while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb disk_gb storage_disks_gb network; do
+while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb disk_gb storage_disks_gb network pci_devices; do
 
   storage_disks_gb="$(printf '%s' "${storage_disks_gb:-}" | tr -d '[:space:]')"
-  # Last column, so it carries the CRLF when the CSV was edited on Windows.
-  # Only \r is stripped: port group names can legitimately contain spaces
-  # ("VM Network").
+  pci_devices="$(printf '%s' "${pci_devices:-}" | tr -d '[:space:]')"
+  # The last column carries the CRLF when the CSV was edited on Windows (that
+  # is pci_devices now, network in CSVs without it). Only \r is stripped from
+  # network: port group names can legitimately contain spaces ("VM Network").
   network="${network%$'\r'}"
   # Empty = the cluster's default port group, so existing CSVs keep working.
   network="${network:-$GOVC_NETWORK}"
@@ -197,13 +216,26 @@ while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb
 
     # NOTE: extraConfig (-e) isn't a vm.create flag, only a vm.change one -
     # that's why it's applied separately right below, not here.
+    # GPU passthrough needs EFI: with BIOS there is no 64-bit MMIO window,
+    # the GPU's large BAR can't be mapped and the NVIDIA driver fails with
+    # "NVRM: BAR1 is 0M @ 0x0". It can't be switched later: RHCOS installed
+    # with a BIOS bootloader doesn't boot under EFI.
+    firmware="${VM_FIRMWARE:-bios}"
+    host_args=()
+    if [[ "$role" == "gpu" ]]; then
+      firmware=efi
+      # The VM has to live on the ESXi host that owns the GPU.
+      [[ -n "${GPU_HOST:-}" ]] && host_args=(-host="$GPU_HOST")
+    fi
+
     govc vm.create \
       -dc="$GOVC_DATACENTER" \
       -pool="$GOVC_RESOURCE_POOL" \
       -ds="$GOVC_DATASTORE" \
       -folder="$GOVC_FOLDER" \
+      "${host_args[@]}" \
       -g=coreos64Guest \
-      -firmware="${VM_FIRMWARE:-bios}" \
+      -firmware="$firmware" \
       -c="$cpu" \
       -m="$memory_mb" \
       -disk="$create_disk" \
@@ -250,6 +282,42 @@ while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb
   # fixes VMs created before these settings (or NTP_SERVERS) were set.
   govc vm.change -vm="$name" "${EXTRA_CONFIG_ARGS[@]}"
 
+  if [[ "$role" == "gpu" ]]; then
+    # Only a warning: an already existing VM keeps its firmware.
+    fw="$(govc vm.info -json "$name" | grep -oiE '"firmware": *"[a-z]+"' | head -1 | grep -oE '(efi|bios)' || true)"
+    [[ "$fw" == "efi" ]] || say_warn "$name: firmware is '${fw:-unknown}', not efi - GPU passthrough will fail (BAR not mapped). Recreate the VM."
+
+    # 64-bit MMIO window for the GPU BARs (an L4 needs ~32 GB of BAR1);
+    # without it the BAR stays unassigned even with EFI. Must be at least the
+    # sum of the GPUs' memory, rounded up to a power of two.
+    # Passthrough also requires reserving ALL guest memory: the ESXi host
+    # has to have memory_mb (plus ~500 MB overhead) unreserved, or adding
+    # the PCI device fails with "does not have sufficient memory resources".
+    govc vm.change -vm="$name" \
+      -e pciPassthru.use64bitMMIO=TRUE \
+      -e pciPassthru.64bitMMIOSizeGB="${GPU_MMIO_SIZE_GB:-64}" \
+      -mem.reservation="$memory_mb"
+    say_info "$name: EFI, 64-bit MMIO ${GPU_MMIO_SIZE_GB:-64} GB, ${memory_mb}MB reserved"
+
+    if [[ -n "$pci_devices" ]]; then
+      power="$(govc vm.info "$name" | sed -n 's/^[[:space:]]*Power state:[[:space:]]*//p')"
+      attached="$(govc device.ls -vm "$name" | grep -ci 'pcipassthrough' || true)"
+      if (( attached > 0 )); then
+        say_dim "    PCI passthrough already attached, skipping"
+      elif [[ "$power" != "poweredOff" ]]; then
+        say_warn "$name: powered on, can't attach PCI devices; power it off and re-run"
+      else
+        IFS='|' read -ra pcis <<< "$pci_devices"
+        for addr in "${pcis[@]}"; do
+          say_info "  attaching PCI device $addr"
+          govc device.pci.add -vm "$name" "$addr"
+        done
+      fi
+    else
+      say_warn "$name: role=gpu without pci_devices - attach the GPU by hand before booting"
+    fi
+  fi
+
   if [[ "$mac_mode" == "dynamic" ]]; then
     mac="$(govc device.info -vm="$name" ethernet-0 |
       sed -n 's/^[[:space:]]*MAC Address:[[:space:]]*//p' |
@@ -259,7 +327,7 @@ while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb
     say_dim "    resolved dynamic MAC: $mac"
   fi
 
-  echo "$name,$role,$mac_mode,$mac,$ip,$prefix,$gateway,$dns,$cpu,$memory_mb,$disk_gb,$storage_disks_gb,$network" >> "$RESOLVED_CSV"
+  echo "$name,$role,$mac_mode,$mac,$ip,$prefix,$gateway,$dns,$cpu,$memory_mb,$disk_gb,$storage_disks_gb,$network,$pci_devices" >> "$RESOLVED_CSV"
 done
 
 say_ok "VM(s) ready. Resolved MAC per node:"
@@ -288,7 +356,7 @@ else
     echo "hosts:"
   } > "$DAY2_DIR/nodes-config.yaml"
 
-  tail -n +2 "$RESOLVED_CSV" | while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb disk_gb storage_disks_gb network; do
+  tail -n +2 "$RESOLVED_CSV" | while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb disk_gb storage_disks_gb network pci_devices; do
     {
       echo "  - hostname: ${name}"
       echo "    interfaces:"
@@ -334,7 +402,7 @@ ISO_DS_NAME="$(basename "$GOVC_ISO_DATASTORE")"
 ISO_REF="[$ISO_DS_NAME] $DAY2_ISO_DATASTORE_PATH"
 say_ok "Uploaded to $ISO_REF"
 
-tail -n +2 "$RESOLVED_CSV" | while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb disk_gb storage_disks_gb network; do
+tail -n +2 "$RESOLVED_CSV" | while IFS=',' read -r name role mac_mode mac ip prefix gateway dns cpu memory_mb disk_gb storage_disks_gb network pci_devices; do
   say_info "$name: attaching ISO and powering on"
   cdrom="$(govc device.ls -vm "$name" | awk '/^cdrom-/{print $1; exit}')"
   [[ -n "$cdrom" ]] || cdrom="$(govc device.cdrom.add -vm "$name")"

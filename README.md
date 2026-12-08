@@ -200,8 +200,8 @@ cp config/examples/new-nodes.csv config/new-nodes.csv
 $EDITOR config/new-nodes.csv     # list ONLY the new machines
 ```
 
-Same schema as `nodes.csv` plus trailing `storage_disks_gb` and `network` columns. Reuses
-`vcenter-vars.env` and `cluster-vars.env` unchanged.
+Same schema as `nodes.csv` plus trailing `storage_disks_gb`, `network` and
+`pci_devices` columns. Reuses `vcenter-vars.env` and `cluster-vars.env` unchanged.
 
 ### Storage nodes for ODF
 
@@ -232,6 +232,25 @@ storage-0,storage,dynamic,,192.0.2.16,24,192.0.2.1,192.0.2.2|192.0.2.3,16,32768,
 > existence; removing that disk leaves the empty controller behind, and the
 > real disks are then attached where they belong.
 
+### GPU nodes (PCI passthrough)
+
+`role=gpu` is also a plain worker to OpenShift. The role prepares the VM so a
+GPU passed through from the ESXi host actually works:
+
+| Setting | Why |
+| ------- | --- |
+| Firmware **EFI** | With BIOS there is no 64-bit MMIO window: the GPU's large BAR is left unassigned and the NVIDIA driver fails with `NVRM: BAR1 is 0M @ 0x0`. It can't be changed later (RHCOS installed with a BIOS bootloader doesn't boot under EFI), so a BIOS GPU VM has to be recreated. |
+| `pciPassthru.use64bitMMIO=TRUE`, `pciPassthru.64bitMMIOSizeGB` | The 64-bit window itself. Size from `GPU_MMIO_SIZE_GB` (default `64`): at least the sum of the GPUs' memory, rounded up to a power of two (one 24 GB L4 → 32; 64 leaves room). |
+| Memory reservation = `memory_mb` | Required by passthrough. The ESXi host must have `memory_mb` **plus ~500 MB of overhead** unreserved, or vCenter refuses the PCI device with *"The host does not have sufficient memory resources to satisfy the reservation"*. Size `memory_mb` to what that host can reserve. |
+| PCI device(s) from `pci_devices` | Host PCI address(es), `\|`-separated, as `govc device.pci.ls -vm <vm>` prints them. Attached only while the VM is powered off. Empty = attach it by hand before the first boot (the script warns). |
+
+Set `GPU_HOST` in `vcenter-vars.env` to the ESXi host that owns the GPU, so the
+VM is created there (passthrough ties the VM to that host).
+
+```csv
+worker-gpu-0,gpu,dynamic,,192.0.2.20,24,192.0.2.1,192.0.2.2,16,32000,600,,,0000:3b:00.0
+```
+
 ### Run
 
 ```sh
@@ -246,6 +265,9 @@ scripts/add-nodes.sh
 | **2/4** | Creates the new VM(s) from `config/new-nodes.csv`, resolves MACs, writes `config/new-nodes.resolved.csv`.                         |
 | **3/4** | Builds `nodes-config.yaml`, runs `oc adm node-image create` against the running cluster, uploads the ISO and boots the new VM(s). |
 | **4/4** | Polls and approves node CSRs until every new node reports `Ready` (30 min timeout), then labels any `role=storage` node for ODF.  |
+
+For `role=gpu`, step 2/4 also creates the VM with EFI, sets the MMIO window and
+memory reservation and attaches the PCI device(s).
 
 ### Auto vs. manual `nodes-config.yaml`
 
@@ -392,19 +414,21 @@ master-0,master,fixed,00:50:56:00:00:01,192.0.2.10,24,192.0.2.1,192.0.2.2|192.0.
 worker-0,worker,dynamic,,192.0.2.13,24,192.0.2.1,192.0.2.2|192.0.2.3,8,16384,120
 ```
 
-`new-nodes.csv` adds two more columns at the end, `storage_disks_gb` and `network`:
+`new-nodes.csv` adds three more columns at the end, `storage_disks_gb`,
+`network` and `pci_devices` (the last one can be omitted entirely):
 
 ```csv
-name,role,mac_mode,mac,ip,prefix,gateway,dns,cpu,memory_mb,disk_gb,storage_disks_gb,network
-worker-2,worker,dynamic,,192.0.2.15,24,192.0.2.1,192.0.2.2|192.0.2.3,8,16384,120,,
-storage-0,storage,dynamic,,192.0.2.16,24,192.0.2.1,192.0.2.2|192.0.2.3,16,32768,120,500|500,
-worker-remote-0,worker,dynamic,,198.51.100.10,24,198.51.100.1,192.0.2.2|192.0.2.3,8,16384,120,,VLAN-150
+name,role,mac_mode,mac,ip,prefix,gateway,dns,cpu,memory_mb,disk_gb,storage_disks_gb,network,pci_devices
+worker-2,worker,dynamic,,192.0.2.15,24,192.0.2.1,192.0.2.2|192.0.2.3,8,16384,120,,,
+storage-0,storage,dynamic,,192.0.2.16,24,192.0.2.1,192.0.2.2|192.0.2.3,16,32768,120,500|500,,
+worker-remote-0,worker,dynamic,,198.51.100.10,24,198.51.100.1,192.0.2.2|192.0.2.3,8,16384,120,,VLAN-150,
+worker-gpu-0,gpu,dynamic,,192.0.2.20,24,192.0.2.1,192.0.2.2,16,32000,600,,,0000:3b:00.0
 ```
 
 | Column      | Options / format       | Description                                                                 |
 | ----------- | ---------------------- | --------------------------------------------------------------------------- |
 | `name`      | e.g. `master-0`        | VM name in vCenter **and** node hostname. Must be unique in the datacenter. |
-| `role`      | `master` \| `worker`   | `new-nodes.csv` accepts **`worker` or `storage`** only.                     |
+| `role`      | `master` \| `worker`   | `new-nodes.csv` accepts **`worker`, `storage` or `gpu`** only.              |
 | `mac_mode`  | `fixed` \| `dynamic`   | Where the MAC comes from — see below.                                       |
 | `mac`       | `00:50:56:00:00:01`    | **Required** if `mac_mode=fixed`; **leave empty** if `dynamic`.             |
 | `ip`        | `192.0.2.10`           | Static IP. Always required — no DHCP.                                       |
@@ -416,6 +440,7 @@ worker-remote-0,worker,dynamic,,198.51.100.10,24,198.51.100.1,192.0.2.2|192.0.2.
 | `disk_gb`   | `120`                  | OS disk size in **GB**. 100 minimum. Always on `pvscsi`.                    |
 | `storage_disks_gb` | `500\|500`      | `new-nodes.csv` only. Data disk sizes in **GB**, `\|`-separated, attached on an NVMe controller. **Required** for `role=storage`, **must be empty** otherwise. |
 | `network` | `VLAN-150` | `new-nodes.csv` only. vSphere port group for the node's NIC. **Empty** = `GOVC_NETWORK`. Set it for a node in a different subnet than `machineNetwork`: it must be the port group where that node's `ip`/`gateway` live. Checked against vCenter before any VM is created. |
+| `pci_devices` | `0000:3b:00.0` | `new-nodes.csv` only. Host PCI address(es) to pass through, `\|`-separated. **Only valid with `role=gpu`**. See *GPU nodes*. |
 
 **`mac_mode`:**
 
